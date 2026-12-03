@@ -86,6 +86,12 @@ struct connection_error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Thrown when a connection that was opened did not pass its check, see
+// SetCheck.
+struct check_failure : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 // The connection to the database, shared by a DatabaseConnection and the
 // queries that were made from it, together with the thread that runs queries
 // in the background and, in between, looks after a connection that listens.
@@ -120,6 +126,13 @@ private:
   std::mutex _connection_mtx;
   std::shared_ptr<Link> _connection;
   std::string _options;
+  // What a connection runs before anything else, see SetCheck. Empty for
+  // none.
+  std::string _check;
+  // Why the connection is not to be opened again, once one that was opened
+  // again did not pass the check. Until the next connect that works,
+  // everything that needs the server fails with it, see ready.
+  std::optional<std::string> _rejected;
   std::string _encoding;
   std::map<std::string, std::string> _prepared;
   // The channels that are listened to.
@@ -327,6 +340,23 @@ private:
 
     PQsetNoticeReceiver(conn, receive_notice, link.get());
 
+    // Before anything else, the encoding included: nothing is to reach a
+    // server that does not pass. A connection that is lost meanwhile has not
+    // been answered, and is tried again like one that could not be opened.
+    if (!_check.empty()) {
+      result_t res(PQexec(conn, _check.c_str()));
+
+      if (!link->is_open())
+        throw connection_error(message_of(conn, res.get()));
+
+      bool answered = PQresultStatus(res.get()) == PGRES_TUPLES_OK;
+
+      if (!answered || PQntuples(res.get()) < 1 || PQnfields(res.get()) < 1
+        || std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
+        throw check_failure("pg - the server did not pass the check of the connection, nothing is sent to it"
+          + (answered ? std::string() : ": " + message_of(conn, res.get())));
+    }
+
     if (!_encoding.empty() && PQsetClientEncoding(conn, _encoding.c_str()) != 0)
       throw connection_error(message_of(conn));
 
@@ -408,6 +438,9 @@ private:
 
       _failure = e.what();
       _unavailable = ended + (ended - began);
+      throw;
+    } catch (const check_failure &e) {
+      _rejected = e.what();
       throw;
     }
 
@@ -574,6 +607,11 @@ private:
       if (_closed)
         throw closed();
 
+      // The server did not pass the check, and asking again will not change
+      // its answer: what it gave was already the answer of a working one.
+      if (_rejected)
+        throw check_failure(*_rejected);
+
       if (!insist && std::chrono::steady_clock::now() < _unavailable)
         throw connection_error(_failure);
 
@@ -602,6 +640,10 @@ private:
       // This says as much.
       _orphaned.reset();
       throw;
+    } catch (const check_failure &) {
+      // And so does this, nothing is going to run on that server again.
+      _orphaned.reset();
+      throw;
     }
 
     if (_orphaned) {
@@ -623,6 +665,14 @@ private:
   // lock is locked from there on, and the connection is opened the way it is
   // for a query. Whoever escapes before running the query that would have
   // opened it is not to be stopped short of that query.
+  //
+  // A connection that did not pass its check is not opened again, and one
+  // that was closed before that has nothing left to escape with. It gets
+  // none, and escapes with what libpq last heard from any server: whatever
+  // it builds fails without being sent, through the query that is the one
+  // to say so. What it escapes is also right for any other connection with
+  // the same encoding and standard_conforming_strings, as those to one
+  // server have.
   std::shared_ptr<Link> escapable(std::unique_lock<std::mutex> &lock) {
     auto link = Peek();
 
@@ -631,6 +681,11 @@ private:
 
     if (!lock.owns_lock())
       lock = turn();
+
+    if (_rejected) {
+      link = Peek();
+      return link->conn ? link : nullptr;
+    }
 
     ready();
     return _connection;
@@ -1285,7 +1340,7 @@ private:
     // One that was closed is not lost. And a server that is away may be so
     // for a while: connecting keeps everything waiting that needs _mtx, for
     // as long as the server takes to answer or not to.
-    if (_closed || _deactivated || std::chrono::steady_clock::now() < _retry)
+    if (_closed || _deactivated || _rejected || std::chrono::steady_clock::now() < _retry)
       return;
 
     try {
@@ -1324,6 +1379,9 @@ private:
     } catch (const connection_error &e) {
       result.error = e.what();
       result.details.emplace("connection_lost", true);
+    } catch (const check_failure &e) {
+      result.error = e.what();
+      result.details.emplace("check_failed", true);
     } catch (const std::exception &e) {
       result.error = e.what();
     }
@@ -1483,7 +1541,21 @@ public:
     _closed = false;
     _emit = nullptr;
     _orphaned.reset();
+    _rejected.reset();
     note_channels();
+  }
+
+  // Has every connection that is opened from here on, by Connect or again
+  // after one was lost, run check before anything else and given true as the
+  // first column of the first row. One that was opened again and does not is
+  // not used: the queries that were queued for it fail, nothing more is sent
+  // and the session is not opened again before the next Connect that works,
+  // see ready. A Connect whose connection does not pass fails. An empty check
+  // is none. The connection that is open is not checked again.
+  void SetCheck(std::string check) {
+    auto lock = turn();
+
+    _check = std::move(check);
   }
 
   void Disconnect() {
@@ -1623,7 +1695,8 @@ public:
     std::lock_guard<std::mutex> use(_use_mtx);
     std::string escaped(text.size() * 2 + 1, '\0');
     int error = 0;
-    size_t length = PQescapeStringConn(link->conn, escaped.data(), text.data(), text.size(), &error);
+    size_t length = link ? PQescapeStringConn(link->conn, escaped.data(), text.data(), text.size(), &error)
+                         : PQescapeString(escaped.data(), text.data(), text.size());
 
     if (error)
       throw std::invalid_argument(message_of(link->conn));
@@ -1641,8 +1714,12 @@ public:
   std::string QuoteName(const std::string &text) {
     auto lock = escaping(text);
 
-    if (lock.owns_lock())
-      return quoted_name(escapable(lock)->conn, text);
+    if (lock.owns_lock()) {
+      auto link = escapable(lock);
+
+      if (link)
+        return quoted_name(link->conn, text);
+    }
 
     // libpq clears the error message of the connection for this one, whatever
     // the text is, so it only gets the text that waited for the running query.
@@ -1709,6 +1786,9 @@ public:
     } catch (const connection_error &e) {
       result.error = e.what();
       result.details.emplace("connection_lost", true);
+    } catch (const check_failure &e) {
+      result.error = e.what();
+      result.details.emplace("check_failed", true);
     } catch (const std::exception &e) {
       result.error = e.what();
     }

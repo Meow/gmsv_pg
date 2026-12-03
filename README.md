@@ -150,6 +150,20 @@ A connection that listens does not wait for a query when it is lost. It is opene
 
 While the server cannot be reached, not every query waits for an attempt of its own to open the connection. After an attempt that failed, whatever needs the connection fails at once with the error of that attempt, for as long as that attempt took. So a queue of queries waits for a server that does not answer once, not once for every query. `connect` and `activate` always try.
 
+A connection can be given a check, a query that runs before anything else whenever the connection is opened, by `connect` and again after it was lost. It passes when the first column of its first row is true. One whose server has to be the same all along, as when what was written shortly before a crash of the server may be lost, checks when the server started and when it last reset its shared statistics, which it does when it recovers from a crash, also from the crash of a single one of its processes, after which it goes on without starting again. Compared as seconds since the epoch, the times do not depend on the DateStyle and the TimeZone of the session:
+
+```lua
+local identity = db:query("select extract(epoch from pg_postmaster_start_time())::text as started, "
+  .. "extract(epoch from (select stats_reset from pg_stat_archiver))::text as reset")
+identity:set_sync(true)
+local ok, rows = identity:run()
+db:set_check("select extract(epoch from pg_postmaster_start_time()) = " .. db:quote(rows[1].started) .. "::numeric "
+  .. "and extract(epoch from (select stats_reset from pg_stat_archiver)) is not distinct from "
+  .. (rows[1].reset and db:quote(rows[1].reset) .. "::numeric" or "null"))
+```
+
+A connection opened again that does not pass is not used. The queries that were queued for it fail without being sent, and so does everything after them, at once and without another attempt to open the connection, until a `connect` works. The details of their errors have `check_failed`. A `connect` that does not pass fails, its third return value is a table with `check_failed`, and a connection that was there before stays as it was. A check that fails with an error at the server does not pass either, whatever the error is, a `statement_timeout` that is too short for it included. A check that loses the connection is not an answer: it counts as a connection that could not be opened. `escape`, `quote` and `quote_name` go on working on a connection that did not pass, without throwing for it: with the connection that was lost, or, when that was closed before, as libpq last heard from a server, since nothing they build is sent through that connection anyway.
+
 A connection that was closed with `disconnect` is not opened again by a query. Its queries fail, the ones that were still queued included, until `activate` or `connect` is called. `deactivate` closes it until something needs it. Either way it comes back like one that was lost, with its encoding, its prepared statements and its channels. A `connect` that works is what forgets all three.
 
 Whatever is synchronous waits for the queries that are on their way to the server, eight at most, but not for the ones that are queued behind them. That is a query that was set to be synchronous, and `connect`, `disconnect`, `activate`, `deactivate`, `prepare`, `unprepare`, `listen`, `unlisten` and `set_encoding`. `cancel`, `is_open`, `server_version` and `protocol_version` wait for nothing. Neither do `escape`, `quote` and `quote_name` as a rule, so that building a query does not hold up the server while another one runs. They do wait for text that is not valid UTF-8, and for all text that is not plain ASCII if the encoding of the connection is another one than UTF8. `escape` and `quote` also wait where they have to open the connection first, after `deactivate`.
@@ -224,10 +238,12 @@ function object:remove_listeners()
 -- up on after 5 seconds, unless connect_timeout says otherwise. The same goes
 -- for a lost connection that is opened again.
 --
--- Returns true if successful, false and the error message otherwise.
+-- Returns true if successful, false and the error message otherwise, and
+-- after that a table with check_failed = true if the connection did not pass
+-- its check, see set_check.
 -- If it fails, a connection that was there before stays as it was. If it
 -- works, the encoding that was set, the prepared statements and the channels
--- of that connection are forgotten.
+-- of that connection are forgotten, while the check stays.
 function DatabaseConnection:connect(host, user, password, db, port, extra_string_to_append)
 
 -- What connect was last called with, whether it worked or not. These are
@@ -276,7 +292,12 @@ function DatabaseConnection:query_prepared(name)
 -- disconnect: how to escape depends on the server. A connection that was
 -- lost still escapes. One that was closed with deactivate is opened again
 -- for this, the way it is for a query, and the error is thrown if that does
--- not work.
+-- not work. One that did not pass its check, see set_check, is not opened
+-- again for this: once it has no connection left to escape with, it escapes
+-- as libpq last heard from a server, without an error for text that is not
+-- valid in the encoding, since nothing that it builds is sent through it.
+-- That text is right for any other connection with the same encoding and
+-- standard_conforming_strings, as those to one server have.
 --
 -- Returns an escaped string, or nothing if str is not a string
 function DatabaseConnection:escape(str)
@@ -419,6 +440,24 @@ DatabaseConnection:on("reconnect", function() end)
 -- is "invalid encoding" if encoding is not a string
 function DatabaseConnection:set_encoding(encoding)
 
+-- Set a query that every connection opened after this runs before anything
+-- else, the encoding included, whether it is opened by connect or again after
+-- it was lost. The connection that is open is not checked.
+--
+-- query: the check, which passes if the first column of its first row is
+--   true. nil removes it.
+--
+-- A connection opened again that does not pass is closed and nothing is sent
+-- to its server: the queries that were queued for it and every one after
+-- them fail at once, with check_failed in the details of their errors, and
+-- activate fails as well, until a connect works, while escape, quote and
+-- quote_name do not throw for it. A connect that does not pass fails. An
+-- error of the check at the server does not pass; a connection that is lost
+-- during the check counts as one that could not be opened.
+--
+-- Throws an error if query is neither a string nor nil.
+function DatabaseConnection:set_check(query)
+
 -- DatabaseQuery class
 
 -- Execute the current query. It can be run any number of times.
@@ -481,7 +520,9 @@ DatabaseQuery:on("success", function(result, size, affected) end)
 --     schema, table, column, datatype, constraint: the name of what the
 --       error is about
 --   If the query failed because the connection was lost, or was lost before
---   and could not be opened again, connection_lost is true.
+--   and could not be opened again, connection_lost is true. If it was not sent
+--   because the connection was opened again and did not pass its check, see
+--   set_check, check_failed is true.
 DatabaseQuery:on("error", function(error, details) end)
 
 -- Called for every warning or notice that the server sent while the query

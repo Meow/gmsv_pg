@@ -131,6 +131,7 @@ public:
     AddMethod("listen", listen);
     AddMethod("unlisten", unlisten);
     AddMethod("set_encoding", set_encoding);
+    AddMethod("set_check", set_check);
   }
 public:
   LUA_METHOD(create) {
@@ -205,14 +206,30 @@ public:
     if (extra)
       connection_string += " " + *extra;
 
-    int results = attempt(LUA, [&] {
+    int results = 2;
+
+    // As attempt, except that a connection that did not pass its check says
+    // so in details, the way a query does.
+    try {
       // The connection string ends at the first zero byte, and with it
       // whatever was to come after the argument that has one.
       if (connection_string.find('\0') != std::string::npos)
         throw std::invalid_argument("pg - connection parameters contain a zero byte");
 
       obj->_session->Connect(connection_string);
-    });
+      LUA->PushBool(true);
+      results = 1;
+    } catch (const check_failure &e) {
+      LUA->PushBool(false);
+      LUA->PushString(e.what());
+      LUA->CreateTable();
+      LUA->PushBool(true);
+      LUA->SetField(-2, "check_failed");
+      results = 3;
+    } catch (const std::exception &e) {
+      LUA->PushBool(false);
+      LUA->PushString(e.what());
+    }
 
     // The channels stay with the database that was connected to before.
     obj->settle(LUA);
@@ -406,6 +423,19 @@ public:
     return attempt(LUA, [&] {
       obj->_session->SetEncoding(check_text(LUA, 2, "invalid encoding", "encoding"));
     });
+  }
+
+  // A query for every connection that is opened from here on to run before
+  // anything else, see Session::SetCheck. nil is none.
+  LUA_METHOD(set_check) {
+    auto obj = Pop(LUA, 1);
+    std::string check;
+
+    if (!LUA->IsType(2, Type::Nil))
+      check = check_text(LUA, 2, "pg - check query is invalid", "check query");
+
+    obj->_session->SetCheck(std::move(check));
+    return 0;
   }
 
   STRING_GETTER(_host, get_host)
