@@ -2,7 +2,7 @@
 
 All notable changes to gmsv_pg in 2026. The previous release, 1.0.2, dates from March 2019.
 
-## Unreleased
+## 2.2.0 - 2026-12-04
 
 ### Added
 
