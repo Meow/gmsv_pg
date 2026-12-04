@@ -8,6 +8,10 @@ All notable changes to gmsv_pg in 2026. The previous release, 1.0.2, dates from 
 
 - `DatabaseConnection:set_check(query)` sets a query that every connection runs before anything else whenever it is opened, by `connect` and again after it was lost. A connection opened again that does not pass is not used: the queries queued for it and all that follow fail without being sent, with `check_failed` in the details of their errors, until a `connect` works. A `connect` that does not pass fails with `check_failed` in a third return value. `escape`, `quote` and `quote_name` do not throw for a connection that did not pass. Checking `pg_postmaster_start_time()` and the `stats_reset` of `pg_stat_archiver` keeps a client from writing to a server that has started again or recovered from a crash since it connected, and may have lost the last commits.
 
+### Changed
+
+- Results take less work to put together: the fields of a row are no longer searched into their place one by one, and a whole number is read from its text once instead of twice. A connection that is opened asks the server for the boolean and numeric types only, which are the ones whose values do not reach Lua as strings, instead of for every type there is. What Lua gets is the same as before.
+
 ## 2.1.0 - 2026-11-25
 
 ### Changed

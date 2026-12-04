@@ -6,6 +6,7 @@
 #include <GarrysMod/Lua/LuaObject.h>
 #include <GarrysMod/Lua/LuaEvent.h>
 #include <libpq-fe.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>

@@ -369,8 +369,10 @@ private:
       throw connection_error(message_of(conn));
 
     // The category of a type decides which Lua type its values end up as.
+    // Booleans and numbers are the ones that do not end up as a string, so
+    // those are all that is asked for.
     {
-      result_t res(PQexec(conn, "select oid, typcategory from pg_type"));
+      result_t res(PQexec(conn, "select oid, typcategory from pg_type where typcategory in ('B', 'N')"));
 
       if (PQresultStatus(res.get()) != PGRES_TUPLES_OK)
         throw connection_error(message_of(conn, res.get()));
@@ -711,8 +713,16 @@ private:
     long long whole = 0;
     auto parsed_whole = std::from_chars(text.data(), end, whole);
 
-    if (parsed_whole.ptr == end && (parsed_whole.ec != std::errc() || whole > MAX_EXACT || whole < -MAX_EXACT))
-      return LuaValue(std::string(text));
+    if (parsed_whole.ptr == end) {
+      if (parsed_whole.ec != std::errc() || whole > MAX_EXACT || whole < -MAX_EXACT)
+        return LuaValue(std::string(text));
+
+      // A whole number that fits is the Lua number as it is, there is nothing
+      // more to read from the text. Except for -0, which only is one as a
+      // double.
+      if (whole != 0 || text.front() != '-')
+        return LuaValue((double)whole);
+    }
 
     auto parsed = std::from_chars(text.data(), end, value);
 
@@ -733,36 +743,48 @@ private:
     // has by that name, and the others are not in it. That goes for every
     // row, also for one where the first is NULL: the name is not to stand
     // for one column here and for another there.
-    std::vector<bool> hidden;
     std::set<std::string_view> taken;
+    // The columns that a row has, in the order that a table keeps their names
+    // in. A row is filled in that order: every field belongs behind the ones
+    // the row has so far, which is where it is put without a search for its
+    // place.
+    std::vector<int> order;
+
+    names.reserve(columns);
+    categories.reserve(columns);
+    order.reserve(columns);
 
     for (int column = 0; column < columns; column++) {
       auto type = _types.find(PQftype(res, column));
 
       names.emplace_back(PQfname(res, column));
       categories.push_back(type != _types.end() ? type->second : '\0');
-      hidden.push_back(!taken.insert(PQfname(res, column)).second);
+
+      if (taken.insert(PQfname(res, column)).second)
+        order.push_back(column);
     }
+
+    std::sort(order.begin(), order.end(), [&names](int a, int b) { return names[a] < names[b]; });
 
     for (int row = 0, count = PQntuples(res); row < count; row++) {
       LuaValue::table_t fields;
 
-      for (int column = 0; column < columns; column++) {
+      for (int column : order) {
         // NULL is nil, which is the same as not being in the table.
-        if (hidden[column] || PQgetisnull(res, row, column))
+        if (PQgetisnull(res, row, column))
           continue;
 
         std::string_view field(PQgetvalue(res, row, column), PQgetlength(res, row, column));
 
         switch (categories[column]) {
         case TYPCATEGORY_BOOLEAN:
-          fields.emplace(names[column], field == "t");
+          fields.emplace_hint(fields.end(), names[column], field == "t");
           break;
         case TYPCATEGORY_NUMERIC:
-          fields.emplace(names[column], number(field));
+          fields.emplace_hint(fields.end(), names[column], number(field));
           break;
         default:
-          fields.emplace(names[column], std::string(field));
+          fields.emplace_hint(fields.end(), names[column], std::string(field));
         }
       }
 
@@ -899,6 +921,8 @@ private:
   // connection has the reason.
   static void send(PGconn *conn, const Statement &statement, Outcome &outcome) {
     std::vector<const char *> values;
+
+    values.reserve(statement.params.size());
 
     for (const auto &param : statement.params)
       values.push_back(param ? param->c_str() : nullptr);
@@ -1861,6 +1885,7 @@ public:
 inline std::vector<LuaValue> notice_args(Notice &notice) {
   std::vector<LuaValue> args;
 
+  args.reserve(2);
   args.emplace_back(std::move(notice.message));
   args.emplace_back(std::move(notice.details));
   return args;
@@ -1900,6 +1925,8 @@ inline int run_statement(ILuaBase *LUA, Session &session, bool sync, Statement s
   try {
     session.Enqueue(std::move(statement), [events, self](QueryResult result) {
       std::vector<LuaValue> args;
+
+      args.reserve(3);
 
       // The query stays held until the event after these.
       for (Notice &notice : result.notices)

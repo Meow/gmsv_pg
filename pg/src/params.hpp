@@ -36,10 +36,14 @@ inline std::string number_param(double value) {
 // apart from the statement, nothing in them has to be escaped.
 inline std::vector<param_t> pop_params(ILuaBase *LUA, int first) {
   std::vector<param_t> params;
+  int top = LUA->Top();
+  // Which one it is, for an error to say.
+  auto number = [first](int i) { return std::to_string(i - first + 1); };
 
-  for (int i = first, top = LUA->Top(); i <= top; i++) {
-    std::string number = std::to_string(i - first + 1);
+  if (top >= first)
+    params.reserve(top - first + 1);
 
+  for (int i = first; i <= top; i++) {
     switch (LUA->GetType(i)) {
     case Type::Nil:
       params.emplace_back();
@@ -56,13 +60,13 @@ inline std::vector<param_t> pop_params(ILuaBase *LUA, int first) {
       // Text goes to the server zero terminated, the rest of the value would
       // be cut off without a word.
       if (value.find('\0') != std::string::npos)
-        throw std::invalid_argument("pg - parameter #" + number + " contains a zero byte, binary data has to go through escape_bytea");
+        throw std::invalid_argument("pg - parameter #" + number(i) + " contains a zero byte, binary data has to go through escape_bytea");
 
       params.emplace_back(std::move(value));
       break;
     }
     default:
-      throw std::invalid_argument("pg - bad parameter #" + number + " (string, number, boolean or nil expected)");
+      throw std::invalid_argument("pg - bad parameter #" + number(i) + " (string, number, boolean or nil expected)");
     }
   }
 
