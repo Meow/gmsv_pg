@@ -16,18 +16,18 @@ struct Notice {
 
 // What is left of a query once it ran.
 struct QueryResult {
-  bool success = false;
+  // The number of rows that the command inserted, updated, deleted or, for a
+  // select, returned.
+  double affected = 0;
   std::string error;
   // What is known about the error beyond its message: the fields that the
   // server sent along with it, and whether the connection is gone.
   LuaValue::table_t details;
   LuaValue::table_t rows;
-  int size = 0;
-  // The number of rows that the command inserted, updated, deleted or, for a
-  // select, returned.
-  double affected = 0;
   // In the order they arrived, all of them before the query was over.
   std::vector<Notice> notices;
+  int size = 0;
+  bool success = false;
 };
 
 // A statement to run. It is nothing but data, so that whatever is about to
@@ -42,9 +42,9 @@ struct Statement {
     Prepared
   };
 
-  Kind kind = Plain;
   std::string text;
   std::vector<param_t> params;
+  Kind kind = Plain;
 };
 
 struct result_deleter {
@@ -115,6 +115,16 @@ private:
     callback_t done;
   };
 
+  // The members go from the widest alignment to the narrowest, which leaves
+  // no gaps between them on any platform: on 32-bit Windows a point in time
+  // is aligned wider than a pointer, so those come first, and the flags last.
+
+  // The worker does not try to open a lost connection again before this, see
+  // idle.
+  std::chrono::steady_clock::time_point _retry = std::chrono::steady_clock::time_point::min();
+  // Whatever else needs the connection does not try before this. Until then
+  // it fails right away, with _failure, see reopen.
+  std::chrono::steady_clock::time_point _unavailable = std::chrono::steady_clock::time_point::min();
   std::mutex _mtx;
   // Held while waiting for _mtx, see turn.
   std::mutex _turn_mtx;
@@ -141,31 +151,29 @@ private:
   // called with _mtx held, by whichever thread has it.
   emitter_t _emit;
   std::unordered_map<Oid, char> _types;
-  // Closed on purpose, as opposed to a connection that was lost.
-  bool _closed = false;
-  // Closed until something needs it, see Deactivate. Listening does not.
-  bool _deactivated = false;
-  // The worker does not try to open a lost connection again before this, see
-  // idle.
-  std::chrono::steady_clock::time_point _retry = std::chrono::steady_clock::time_point::min();
-  // Whatever else needs the connection does not try before this. Until then
-  // it fails right away, with what went wrong the last time, see reopen.
-  std::chrono::steady_clock::time_point _unavailable = std::chrono::steady_clock::time_point::min();
+  // What went wrong the last time the connection could not be opened, see
+  // _unavailable.
   std::string _failure;
   // What the server ending the connection came to, if it did so in the
   // middle of a transaction and nothing has failed over it yet. The next
   // statement does, see ready_to_run.
   std::optional<std::string> _orphaned;
-  // Whether the client encoding is UTF8, for escaping.
-  std::atomic<bool> _utf8{false};
 
   std::mutex _queue_mtx;
   std::condition_variable _queue_cv;
   std::deque<Job> _queue;
   std::thread _worker;
+
+  // Closed on purpose, as opposed to a connection that was lost.
+  bool _closed = false;
+  // Closed until something needs it, see Deactivate. Listening does not.
+  bool _deactivated = false;
+  // Whether the worker stops once the queue is empty, see dismiss.
   bool _finishing = false;
   // Whether the worker closes the connection when it finishes, see Shutdown.
   bool _closing = false;
+  // Whether the client encoding is UTF8, for escaping.
+  std::atomic<bool> _utf8{false};
   // Whether there are channels, for the worker and for whoever must not wait
   // for _mtx to find out. Changes with both _mtx and _queue_mtx held.
   std::atomic<bool> _listening{false};
@@ -879,12 +887,12 @@ private:
   // What has come of a statement so far, while its results are read.
   struct Outcome {
     QueryResult out;
-    // Whether libpq took the statement.
-    bool sent = false;
     // The last result that is no error, and the first one that is.
     result_t last, failed;
     // Why the statement was not gone through with, if it was not.
     const char *refused = nullptr;
+    // Whether libpq took the statement.
+    bool sent = false;
   };
 
   // Hands the statement to libpq, the way its kind is sent. Without that the
